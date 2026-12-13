@@ -37,7 +37,7 @@ h1{font-weight:300;font-size:32px;line-height:1.05;margin:0;letter-spacing:.02em
 </style>
 <main>
   <h1>Pulse Breath</h1>
-  <p class="sub">Prototype 001, pour la nuit</p>
+  <p class="sub">Prototype 002, pour la nuit</p>
 
   <div class="stage" id="stage">
     <div class="halo"></div>
@@ -78,7 +78,7 @@ button:disabled{opacity:.45}
   </div>
   <div class="fig"><canvas id="chart"></canvas></div>
   <p class="win" id="win"></p>
-  <p class="msg">Dans l'appli WHOOP, active d'abord la diffusion du rythme cardiaque. Garde l'écran au plus sombre. Ceci est un outil d'écoute de soi, pas un appareil médical.</p>
+  <p class="msg">Avant de connecter, ferme nRF Connect ou toute autre appli reliée au bracelet. Garde l'écran au plus sombre. Ceci est un outil d'écoute de soi, pas un appareil médical.</p>
 </main>
 
 <script>
@@ -147,9 +147,9 @@ async function connect(){
   if(!navigator.bluetooth){setStatus("Ce navigateur ne donne pas accès au Bluetooth. Ouvre cette page dans Chrome sur Android, avec le Bluetooth activé. Le guide de respiration fonctionne quand même.",true);return}
   try{
     setStatus('Recherche du bracelet…');
-    device=await navigator.bluetooth.requestDevice({filters:[{services:['heart_rate']},{namePrefix:'WHOOP'}],optionalServices:['heart_rate']});
+    device=await navigator.bluetooth.requestDevice({filters:[{services:['heart_rate']},{namePrefix:'W '},{namePrefix:'WHOOP'}],optionalServices:['heart_rate','battery_service']});
     device.addEventListener('gattserverdisconnected',()=>{setStatus('Bracelet déconnecté. Touche « Connecter » pour reprendre.',true);$('btnConnect').disabled=false});
-    const server=await device.gatt.connect();
+    let server;for(let k=0;k<3;k++){try{server=await device.gatt.connect();break}catch(e){if(k==2)throw e;await new Promise(r=>setTimeout(r,800))}}
     const svc=await server.getPrimaryService('heart_rate');
     const ch=await svc.getCharacteristic('heart_rate_measurement');
     ch.addEventListener('characteristicvaluechanged',onHR);
@@ -160,7 +160,7 @@ async function connect(){
     const m=String(err&&err.message||err);
     if(/cancel/i.test(m))setStatus('Connexion annulée. Le guide de respiration reste disponible.');
     else if(/permission|policy|allowed|SecurityError/i.test(m+err?.name))setStatus("Le Bluetooth est bloqué. Ouvre la page directement dans Chrome, pas dans une autre appli, et autorise l'accès aux appareils à proximité.",true);
-    else setStatus('Le bracelet ne répond pas. Vérifie que la diffusion du rythme cardiaque est activée dans l\'appli WHOOP, puis réessaie.',true);
+    else setStatus('Le bracelet ne répond pas ('+(err?.name||'')+' : '+m+'). Vérifie que nRF Connect est bien déconnecté, puis réessaie.',true);
   }
 }
 $('btnConnect').addEventListener('click',connect);
