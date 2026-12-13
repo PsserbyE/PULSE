@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pulse Breath 003</title>
+<title>Pulse Breath 004</title>
 <meta name="claude:search" content="Un compagnon de respiration nocturne : un cercle lumineux qui s'ouvre et se referme pour guider une cohérence cardiaque de cinq secondes. La page peut se connecter en Bluetooth à un capteur cardiaque pour afficher le pouls en direct, une courbe et une estimation de la HRV. Ambiance sombre et douce, pensée pour la nuit.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@300;500;700&display=swap" rel="stylesheet">
@@ -37,7 +37,7 @@ h1{font-weight:300;font-size:32px;line-height:1.05;margin:0;letter-spacing:.02em
 </style>
 <main>
   <h1>Pulse Breath</h1>
-  <p class="sub">Prototype 003, pour la nuit</p>
+  <p class="sub">Prototype 004, pour la nuit</p>
 
   <div class="stage" id="stage">
     <div class="halo"></div>
@@ -149,13 +149,22 @@ async function connect(){
     setStatus('Recherche du bracelet…');
     device=await navigator.bluetooth.requestDevice({filters:[{services:['heart_rate']},{namePrefix:'W '},{namePrefix:'WHOOP'}],optionalServices:['heart_rate','battery_service']});
     device.addEventListener('gattserverdisconnected',()=>{setStatus('Bracelet déconnecté. Touche « Connecter » pour reprendre.',true);$('btnConnect').disabled=false});
-    const step=(label,p)=>{setStatus(label);return Promise.race([p,new Promise((_,j)=>setTimeout(()=>j(new Error('délai dépassé à l\'étape : '+label)),15000))])};
-    let server;for(let k=0;k<3;k++){try{server=await step(`Étape 1/4 : connexion au bracelet (essai ${k+1})…`,device.gatt.connect());break}catch(e){if(k==2)throw e;await new Promise(r=>setTimeout(r,800))}}
-    const svc=await step('Étape 2/4 : recherche du service cardiaque…',server.getPrimaryService('heart_rate'));
-    const ch=await step('Étape 3/4 : ouverture de la mesure…',svc.getCharacteristic('heart_rate_measurement'));
-    ch.addEventListener('characteristicvaluechanged',onHR);
-    await step('Étape 4/4 : abonnement au pouls…',ch.startNotifications());
-    setStatus(`Connecté à ${device.name||'ton bracelet'}. Ton cœur arrive en direct.`);setTimeout(()=>{if(lastHr==null)setStatus('Connecté, mais aucun battement reçu après 10 secondes. Resserre le bracelet et attends un peu.',true)},10000);
+    const step=(label,p,ms=15000)=>{setStatus(label);return Promise.race([p,new Promise((_,j)=>setTimeout(()=>j(new Error('délai dépassé à l\'étape : '+label)),ms))])};
+    const waitBeat=ms=>new Promise(r=>{const t0=Date.now(),iv=setInterval(()=>{if(lastHr!=null||Date.now()-t0>ms){clearInterval(iv);r(lastHr!=null)}},250)});
+    let ok=false;
+    for(let attempt=1;attempt<=2&&!ok;attempt++){
+      let server;for(let k=0;k<3;k++){try{server=await step(`Étape 1/4 : connexion au bracelet (essai ${attempt}.${k+1})…`,device.gatt.connect());break}catch(e){if(k==2)throw e;await new Promise(r=>setTimeout(r,800))}}
+      const svc=await step('Étape 2/4 : recherche du service cardiaque…',server.getPrimaryService('heart_rate'));
+      const ch=await step('Étape 3/4 : ouverture de la mesure…',svc.getCharacteristic('heart_rate_measurement'));
+      ch.removeEventListener('characteristicvaluechanged',onHR);
+      ch.addEventListener('characteristicvaluechanged',onHR);
+      setStatus(`Étape 4/4 : écoute du pouls (essai ${attempt})…`);
+      ch.startNotifications().catch(()=>{});
+      ok=await waitBeat(20000);
+      if(!ok){try{await ch.stopNotifications()}catch(e){}try{device.gatt.disconnect()}catch(e){}await new Promise(r=>setTimeout(r,1500))}
+    }
+    if(!ok)throw new Error("aucun battement reçu, même après une reconnexion");
+    setStatus(`Connecté à ${device.name||'ton bracelet'}. Ton cœur arrive en direct.`);
     $('btnConnect').disabled=true;
   }catch(err){
     const m=String(err&&err.message||err);
