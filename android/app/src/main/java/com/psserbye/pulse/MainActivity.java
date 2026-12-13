@@ -2,6 +2,7 @@ package com.psserbye.pulse;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.DatePickerDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
@@ -17,14 +18,15 @@ import android.content.pm.PackageManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.RadialGradient;
-import android.graphics.Shader;
+import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -36,16 +38,18 @@ import android.widget.TextView;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 
 /**
- * PULSE, version 0.1
- * Reads the standard Bluetooth heart rate profile from a WHOOP strap,
- * shows live heart rate, HRV (RMSSD) and a simple stress gauge,
- * guides a 5 s / 5 s breathing exercise and keeps a journal of anxiety moments.
+ * PULSE 0.2
+ * Live heart rate with personal zones, HRV compared to a personal baseline,
+ * indicative stress level, guided breathing, gentle stress reminder and journal.
+ *
+ * (c) 2026 Eric Tshibangu Lubula. All rights reserved.
  */
 public class MainActivity extends Activity {
 
@@ -53,27 +57,41 @@ public class MainActivity extends Activity {
     static final UUID HR_MEASUREMENT = UUID.fromString("00002a37-0000-1000-8000-00805f9b34fb");
     static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    static final int BG = Color.rgb(11, 13, 20);
-    static final int INK = Color.rgb(217, 212, 204);
-    static final int DIM = Color.rgb(125, 122, 134);
-    static final int GLOW = Color.rgb(242, 163, 127);
-    static final int CARD = Color.rgb(16, 19, 29);
+    // Calm, contemporary palette
+    static final int BG = Color.rgb(18, 20, 23);
+    static final int SURFACE = Color.rgb(27, 30, 35);
+    static final int LINE = Color.rgb(42, 46, 53);
+    static final int INK = Color.rgb(232, 230, 225);
+    static final int MUTED = Color.rgb(140, 145, 153);
+    static final int ACCENT = Color.rgb(143, 184, 170);
+
+    // Level colours, soft and readable
+    static final int C_BLUE = Color.rgb(122, 154, 186);
+    static final int C_SAGE = Color.rgb(127, 179, 160);
+    static final int C_SAND = Color.rgb(214, 185, 128);
+    static final int C_AMBER = Color.rgb(214, 156, 104);
+    static final int C_CORAL = Color.rgb(210, 128, 110);
+    static final int C_RED = Color.rgb(190, 98, 98);
 
     final Handler ui = new Handler(Looper.getMainLooper());
 
     BluetoothGatt gatt;
     boolean wantConnected = false;
 
-    // Data
-    final ArrayList<long[]> hrLog = new ArrayList<>();   // {time, bpm}
-    final ArrayList<long[]> rrLog = new ArrayList<>();   // {time, ms}
+    final ArrayList<long[]> hrLog = new ArrayList<>();
+    final ArrayList<long[]> rrLog = new ArrayList<>();
     int lastHr = -1;
     int lastRmssd = -1;
+    int lastStress = -1;
+    long highStressSince = 0;
+    long lastNudge = 0;
+    long lastBaselineSave = 0;
 
-    // Views
-    TextView status, hrText, hrvText, stressText, journalText, sessionText;
+    TextView status, sessionText, journalText, ageText;
+    TextView hrValue, hrLevel, hrvValue, hrvLevel, stressValue, stressLevel;
+    MeterView hrMeter, hrvMeter, stressMeter;
     Button btnConnect, btnBreath, btnAnxious;
-    BreathView breath;
+    GaugeView gauge;
     ChartView chart;
 
     boolean breathing = false;
@@ -88,119 +106,206 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(BG);
         buildUi();
         renderJournal();
+        renderAge();
+        if (birthYear() <= 0) ui.postDelayed(this::askBirthDate, 400);
     }
 
-    // ---------------------------------------------------------------- UI
+    // ------------------------------------------------------------ Profile
+
+    SharedPreferences prefs() {
+        return getSharedPreferences("pulse", MODE_PRIVATE);
+    }
+
+    int birthYear() {
+        return prefs().getInt("birth_y", -1);
+    }
+
+    int age() {
+        int y = birthYear();
+        if (y <= 0) return -1;
+        Calendar now = Calendar.getInstance();
+        int a = now.get(Calendar.YEAR) - y;
+        int m = prefs().getInt("birth_m", 0), d = prefs().getInt("birth_d", 1);
+        int nm = now.get(Calendar.MONTH), nd = now.get(Calendar.DAY_OF_MONTH);
+        if (nm < m || (nm == m && nd < d)) a--;
+        return a;
+    }
+
+    int hrMax() {
+        int a = age();
+        return a > 0 ? 220 - a : 180;
+    }
+
+    void askBirthDate() {
+        int y = birthYear() > 0 ? birthYear() : 1990;
+        int m = prefs().getInt("birth_m", 0), d = prefs().getInt("birth_d", 1);
+        DatePickerDialog dlg = new DatePickerDialog(this, android.R.style.Theme_DeviceDefault_Dialog,
+                (view, year, month, day) -> {
+                    prefs().edit().putInt("birth_y", year).putInt("birth_m", month).putInt("birth_d", day).apply();
+                    renderAge();
+                    if (lastHr > 0) refreshLevels();
+                }, y, m, d);
+        dlg.setTitle("Ta date de naissance, pour calculer tes zones");
+        dlg.getDatePicker().setMaxDate(System.currentTimeMillis());
+        dlg.show();
+    }
+
+    void renderAge() {
+        int a = age();
+        ageText.setText(a > 0
+                ? a + " ans · fréquence max estimée " + hrMax() + " bpm · modifier"
+                : "Indique ta date de naissance pour personnaliser tes zones");
+    }
+
+    // ------------------------------------------------------------ UI helpers
 
     int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
-    TextView label(String s, float size, int color, boolean bold) {
+    TextView text(String s, float size, int color, int weight) {
         TextView t = new TextView(this);
         t.setText(s);
         t.setTextSize(size);
         t.setTextColor(color);
-        t.setGravity(Gravity.CENTER);
-        if (bold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        else t.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        String family = weight >= 600 ? "sans-serif-medium" : (weight <= 300 ? "sans-serif-light" : "sans-serif");
+        t.setTypeface(Typeface.create(family, Typeface.NORMAL));
         return t;
     }
 
-    Button button(String s, boolean main) {
+    GradientDrawable rounded(int fill, int stroke, float radius) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radius));
+        if (stroke != 0) d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    Button button(String s, boolean primary) {
         Button b = new Button(this);
         b.setText(s);
         b.setAllCaps(false);
         b.setTextSize(16);
-        b.setTextColor(main ? GLOW : INK);
-        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
-        d.setColor(main ? Color.rgb(42, 26, 26) : Color.rgb(22, 26, 39));
-        d.setCornerRadius(dp(28));
-        d.setStroke(dp(1), main ? Color.rgb(90, 48, 38) : Color.rgb(29, 33, 48));
-        b.setBackground(d);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setTextColor(primary ? BG : INK);
+        b.setBackground(rounded(primary ? ACCENT : SURFACE, primary ? 0 : LINE, 16));
+        b.setStateListAnimator(null);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54));
         lp.topMargin = dp(10);
         b.setLayoutParams(lp);
         return b;
     }
 
-    View statCard(TextView value, String caption) {
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.VERTICAL);
-        c.setGravity(Gravity.CENTER);
-        c.setPadding(dp(8), dp(12), dp(8), dp(12));
-        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
-        d.setColor(CARD);
-        d.setCornerRadius(dp(14));
-        d.setStroke(dp(1), Color.rgb(29, 33, 48));
-        c.setBackground(d);
-        c.addView(value);
-        c.addView(label(caption, 12, DIM, false));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        lp.setMargins(dp(4), 0, dp(4), 0);
-        c.setLayoutParams(lp);
-        return c;
+    LinearLayout metricCard(String title, TextView value, String unit, TextView level, MeterView meter) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setBackground(rounded(SURFACE, LINE, 18));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(10);
+        card.setLayoutParams(lp);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = text(title, 14, MUTED, 400);
+        top.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        level.setPadding(dp(10), dp(3), dp(10), dp(3));
+        level.setBackground(rounded(LINE, 0, 20));
+        top.addView(level);
+        card.addView(top);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.BOTTOM);
+        row.addView(value);
+        TextView u = text(" " + unit, 14, MUTED, 400);
+        u.setPadding(0, 0, 0, dp(6));
+        row.addView(u);
+        card.addView(row);
+
+        meter.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(10)));
+        card.addView(meter);
+        return card;
     }
 
     void buildUi() {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
         scroll.setFillViewport(true);
-
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(28), dp(20), dp(40));
+        root.setPadding(dp(20), dp(24), dp(20), dp(40));
         scroll.addView(root);
 
-        root.addView(label("PULSE", 30, INK, false));
-        root.addView(label("Ton cœur, ton souffle, ton calme", 14, DIM, false));
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView brand = text("PULSE", 20, INK, 600);
+        brand.setLetterSpacing(0.12f);
+        header.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        String today = new SimpleDateFormat("EEEE d MMMM", Locale.FRANCE).format(new Date());
+        header.addView(text(today.substring(0, 1).toUpperCase(Locale.FRANCE) + today.substring(1), 14, MUTED, 400));
+        root.addView(header);
 
-        breath = new BreathView(this);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(300));
-        blp.topMargin = dp(12);
-        breath.setLayoutParams(blp);
-        root.addView(breath);
+        gauge = new GaugeView(this);
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(290));
+        glp.topMargin = dp(8);
+        root.addView(gauge, glp);
 
-        LinearLayout stats = new LinearLayout(this);
-        stats.setOrientation(LinearLayout.HORIZONTAL);
-        hrText = label("--", 22, INK, true);
-        hrvText = label("--", 22, INK, true);
-        stressText = label("--", 22, INK, true);
-        stats.addView(statCard(hrText, "pouls"));
-        stats.addView(statCard(hrvText, "HRV (ms)"));
-        stats.addView(statCard(stressText, "stress"));
-        root.addView(stats);
-
-        status = label("Touche « Connecter le bracelet » pour commencer.", 14, DIM, false);
-        status.setPadding(0, dp(14), 0, dp(4));
+        status = text("Touche « Connecter le bracelet » pour commencer.", 14, MUTED, 400);
+        status.setGravity(Gravity.CENTER);
         root.addView(status);
 
+        hrValue = text("--", 34, INK, 300);
+        hrLevel = text("--", 13, INK, 600);
+        hrMeter = new MeterView(this, new int[]{C_BLUE, C_SAGE, C_SAND, C_AMBER, C_CORAL, C_RED});
+        root.addView(metricCard("Pouls", hrValue, "bpm", hrLevel, hrMeter));
+
+        hrvValue = text("--", 34, INK, 300);
+        hrvLevel = text("--", 13, INK, 600);
+        hrvMeter = new MeterView(this, new int[]{C_CORAL, C_SAND, C_SAGE});
+        root.addView(metricCard("Variabilité cardiaque (HRV)", hrvValue, "ms", hrvLevel, hrvMeter));
+
+        stressValue = text("--", 34, INK, 300);
+        stressLevel = text("--", 13, INK, 600);
+        stressMeter = new MeterView(this, new int[]{C_SAGE, C_SAND, C_CORAL});
+        root.addView(metricCard("Stress", stressValue, "/ 100", stressLevel, stressMeter));
+
+        ageText = text("", 13, MUTED, 400);
+        ageText.setPadding(0, dp(10), 0, 0);
+        ageText.setOnClickListener(v -> askBirthDate());
+        root.addView(ageText);
+
         btnConnect = button("Connecter le bracelet", false);
-        btnBreath = button("Commencer à respirer", true);
+        btnBreath = button("Respirer", true);
         btnAnxious = button("Je me sens angoissé", false);
         root.addView(btnConnect);
         root.addView(btnBreath);
         root.addView(btnAnxious);
 
-        sessionText = label("", 15, GLOW, false);
-        sessionText.setPadding(0, dp(10), 0, 0);
+        sessionText = text("", 15, ACCENT, 400);
+        sessionText.setGravity(Gravity.CENTER);
+        sessionText.setPadding(0, dp(12), 0, 0);
         root.addView(sessionText);
 
-        TextView chartTitle = label("Ton pouls, 5 dernières minutes", 13, DIM, false);
-        chartTitle.setPadding(0, dp(18), 0, dp(6));
+        TextView chartTitle = text("Pouls, 5 dernières minutes", 14, MUTED, 400);
+        chartTitle.setPadding(0, dp(22), 0, dp(8));
         root.addView(chartTitle);
         chart = new ChartView(this);
-        chart.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(130)));
-        root.addView(chart);
+        root.addView(chart, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(140)));
 
-        TextView jTitle = label("Journal des moments d'angoisse", 13, DIM, false);
-        jTitle.setPadding(0, dp(22), 0, dp(6));
+        TextView jTitle = text("Journal des moments d'angoisse", 14, MUTED, 400);
+        jTitle.setPadding(0, dp(24), 0, dp(8));
         root.addView(jTitle);
-        journalText = label("", 14, INK, false);
-        journalText.setGravity(Gravity.START);
+        journalText = text("", 14, INK, 400);
+        journalText.setLineSpacing(dp(4), 1f);
+        journalText.setPadding(dp(16), dp(14), dp(16), dp(14));
+        journalText.setBackground(rounded(SURFACE, LINE, 18));
         root.addView(journalText);
 
-        TextView note = label("Outil d'écoute de soi, pas un appareil médical. Le score de stress est indicatif.", 12, DIM, false);
+        TextView note = text("Outil d'écoute de soi, pas un appareil médical. Les niveaux sont indicatifs.\n© 2026 Éric Tshibangu Lubula", 12, MUTED, 400);
+        note.setGravity(Gravity.CENTER);
         note.setPadding(0, dp(24), 0, 0);
         root.addView(note);
 
@@ -221,7 +326,156 @@ public class MainActivity extends Activity {
         ui.post(() -> status.setText(s));
     }
 
-    // ---------------------------------------------------------------- Bluetooth
+    // ------------------------------------------------------------ Levels
+
+    static final String[] HR_ZONES = {"Repos", "Zone 1 · Léger", "Zone 2 · Endurance", "Zone 3 · Tempo", "Zone 4 · Seuil", "Zone 5 · Maximum"};
+    static final int[] HR_COLORS = {C_BLUE, C_SAGE, C_SAND, C_AMBER, C_CORAL, C_RED};
+
+    int hrZone(int hr) {
+        double p = hr / (double) hrMax();
+        if (p < 0.5) return 0;
+        if (p < 0.6) return 1;
+        if (p < 0.7) return 2;
+        if (p < 0.8) return 3;
+        if (p < 0.9) return 4;
+        return 5;
+    }
+
+    /** Personal HRV baseline: mean of daily averages over the last 14 days, or -1 if fewer than 3 days. */
+    double hrvBaseline() {
+        String s = prefs().getString("hrv_days", "");
+        if (s.isEmpty()) return -1;
+        String today = dayKey();
+        double sum = 0;
+        int n = 0;
+        for (String part : s.split(";")) {
+            String[] kv = part.split("=");
+            if (kv.length != 2 || kv[0].equals(today)) continue;
+            String[] sc = kv[1].split(",");
+            if (sc.length != 2) continue;
+            double total = Double.parseDouble(sc[0]);
+            int count = Integer.parseInt(sc[1]);
+            if (count > 0) {
+                sum += total / count;
+                n++;
+            }
+        }
+        return n >= 3 ? sum / n : -1;
+    }
+
+    String dayKey() {
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+    }
+
+    void saveHrvSample(int rmssd) {
+        long now = System.currentTimeMillis();
+        if (now - lastBaselineSave < 30000) return;
+        lastBaselineSave = now;
+        String today = dayKey();
+        String s = prefs().getString("hrv_days", "");
+        ArrayList<String> kept = new ArrayList<>();
+        double total = rmssd;
+        int count = 1;
+        for (String part : s.split(";")) {
+            if (part.isEmpty()) continue;
+            String[] kv = part.split("=");
+            if (kv.length != 2) continue;
+            if (kv[0].equals(today)) {
+                String[] sc = kv[1].split(",");
+                if (sc.length == 2) {
+                    total += Double.parseDouble(sc[0]);
+                    count += Integer.parseInt(sc[1]);
+                }
+            } else kept.add(part);
+        }
+        while (kept.size() > 13) kept.remove(0);
+        kept.add(today + "=" + Math.round(total) + "," + count);
+        prefs().edit().putString("hrv_days", String.join(";", kept)).apply();
+    }
+
+    int stressScore(int rmssd) {
+        double base = hrvBaseline();
+        double ln = Math.log(Math.max(1, rmssd));
+        double score;
+        if (base > 0) {
+            // 0 when HRV is 40 % above your baseline, 100 when it is 60 % below
+            double ratio = rmssd / base;
+            score = (1.4 - ratio) / (1.4 - 0.4) * 100.0;
+        } else {
+            score = (4.5 - ln) / (4.5 - 2.5) * 100.0;
+        }
+        return (int) Math.max(0, Math.min(100, Math.round(score)));
+    }
+
+    void setLevel(TextView chip, String label, int color) {
+        chip.setText(label);
+        chip.setTextColor(color);
+        chip.setBackground(rounded(Color.argb(40, Color.red(color), Color.green(color), Color.blue(color)), 0, 20));
+    }
+
+    void refreshLevels() {
+        if (lastHr > 0) {
+            int z = hrZone(lastHr);
+            hrValue.setText(String.valueOf(lastHr));
+            setLevel(hrLevel, HR_ZONES[z], HR_COLORS[z]);
+            hrMeter.set(Math.min(1f, Math.max(0f, (lastHr - 40f) / (hrMax() - 40f))), HR_COLORS[z]);
+            gauge.zoneColor = HR_COLORS[z];
+            gauge.zoneLabel = HR_ZONES[z];
+        }
+        if (lastRmssd > 0) {
+            hrvValue.setText(String.valueOf(lastRmssd));
+            double base = hrvBaseline();
+            String label;
+            int color;
+            float pos;
+            if (base > 0) {
+                double r = lastRmssd / base;
+                if (r < 0.8) { label = "Sous ta moyenne"; color = C_CORAL; }
+                else if (r <= 1.2) { label = "Dans ta moyenne"; color = C_SAND; }
+                else { label = "Au-dessus de ta moyenne"; color = C_SAGE; }
+                pos = (float) Math.min(1, Math.max(0, (r - 0.4) / 1.2));
+            } else {
+                if (lastRmssd < 20) { label = "Basse"; color = C_CORAL; }
+                else if (lastRmssd <= 45) { label = "Moyenne"; color = C_SAND; }
+                else { label = "Bonne"; color = C_SAGE; }
+                pos = Math.min(1f, lastRmssd / 80f);
+            }
+            setLevel(hrvLevel, label, color);
+            hrvMeter.set(pos, color);
+
+            lastStress = stressScore(lastRmssd);
+            stressValue.setText(String.valueOf(lastStress));
+            if (lastStress < 34) setLevel(stressLevel, "Calme", C_SAGE);
+            else if (lastStress < 67) setLevel(stressLevel, "Modéré", C_SAND);
+            else setLevel(stressLevel, "Élevé", C_CORAL);
+            stressMeter.set(lastStress / 100f, lastStress < 34 ? C_SAGE : (lastStress < 67 ? C_SAND : C_CORAL));
+        } else if (!rrLog.isEmpty()) {
+            hrvValue.setText("…");
+            setLevel(hrvLevel, "Calcul en cours", MUTED);
+        }
+        gauge.invalidate();
+    }
+
+    void checkStressNudge() {
+        long now = System.currentTimeMillis();
+        boolean resting = lastHr > 0 && hrZone(lastHr) == 0;
+        if (lastStress >= 67 && resting && !breathing) {
+            if (highStressSince == 0) highStressSince = now;
+            if (now - highStressSince > 180000 && now - lastNudge > 1200000) {
+                lastNudge = now;
+                sessionText.setText("Ton stress est élevé depuis quelques minutes. Et si on respirait ensemble ?");
+                try {
+                    Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                    if (vib != null) vib.vibrate(VibrationEffect.createOneShot(350, VibrationEffect.DEFAULT_AMPLITUDE));
+                } catch (Exception ignored) {
+                }
+            }
+        } else {
+            highStressSince = 0;
+        }
+    }
+
+    // ------------------------------------------------------------ Bluetooth
 
     boolean hasBtPermission() {
         if (Build.VERSION.SDK_INT >= 31) {
@@ -263,13 +517,13 @@ public class MainActivity extends Activity {
         }
         BluetoothDevice strap = findStrap(adapter);
         if (strap == null) {
-            setStatus("Aucun bracelet WHOOP appairé trouvé. Appaire-le une fois dans les réglages Bluetooth ou avec nRF Connect.");
+            setStatus("Aucun bracelet appairé trouvé. Appaire-le une fois dans les réglages Bluetooth.");
             return;
         }
         wantConnected = true;
         btnConnect.setText("Déconnecter le bracelet");
         try {
-            setStatus("Connexion à " + strap.getName() + "…");
+            setStatus("Connexion au bracelet…");
             if (gatt != null) {
                 gatt.close();
                 gatt = null;
@@ -299,15 +553,13 @@ public class MainActivity extends Activity {
         public void onConnectionStateChange(BluetoothGatt g, int st, int newState) {
             try {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    setStatus("Connecté. Recherche du service cardiaque…");
+                    setStatus("Connecté. Recherche du signal cardiaque…");
                     g.discoverServices();
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    if (wantConnected) {
-                        setStatus("Connexion perdue. Nouvelle tentative…");
-                        ui.postDelayed(() -> {
-                            if (wantConnected) connect();
-                        }, 3000);
-                    }
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED && wantConnected) {
+                    setStatus("Connexion perdue. Nouvelle tentative…");
+                    ui.postDelayed(() -> {
+                        if (wantConnected) connect();
+                    }, 3000);
                 }
             } catch (SecurityException e) {
                 setStatus("Autorisation Bluetooth refusée.");
@@ -319,13 +571,9 @@ public class MainActivity extends Activity {
         public void onServicesDiscovered(BluetoothGatt g, int st) {
             try {
                 BluetoothGattService s = g.getService(HR_SERVICE);
-                if (s == null) {
-                    setStatus("Le bracelet ne montre pas de service cardiaque.");
-                    return;
-                }
-                BluetoothGattCharacteristic c = s.getCharacteristic(HR_MEASUREMENT);
+                BluetoothGattCharacteristic c = s == null ? null : s.getCharacteristic(HR_MEASUREMENT);
                 if (c == null) {
-                    setStatus("Mesure cardiaque introuvable.");
+                    setStatus("Le bracelet ne montre pas de signal cardiaque.");
                     return;
                 }
                 g.setCharacteristicNotification(c, true);
@@ -359,7 +607,7 @@ public class MainActivity extends Activity {
     void onHeartData(byte[] v) {
         if (v == null || v.length < 2) return;
         int flags = v[0] & 0xff;
-        int i = 1;
+        int i;
         int hr;
         if ((flags & 1) != 0) {
             if (v.length < 3) return;
@@ -392,17 +640,15 @@ public class MainActivity extends Activity {
         while (!rrLog.isEmpty() && now - rrLog.get(0)[0] > 120000) rrLog.remove(0);
 
         lastRmssd = rmssd(now);
-        hrText.setText(String.valueOf(hr));
-        hrvText.setText(lastRmssd > 0 ? String.valueOf(lastRmssd) : (rrLog.isEmpty() ? "--" : "…"));
-        if (lastRmssd > 0) {
-            int score = stressScore(lastRmssd);
-            stressText.setText(score + "");
-        }
-        if (status.getText().toString().startsWith("Écoute") || status.getText().toString().startsWith("Connecté")) {
+        if (lastRmssd > 0 && hrZone(hr) == 0) saveHrvSample(lastRmssd);
+
+        String st = status.getText().toString();
+        if (st.startsWith("Écoute") || st.startsWith("Connecté") || st.startsWith("Connexion")) {
             status.setText("Ton cœur arrive en direct.");
         }
-        breath.bpm = hr;
-        breath.invalidate();
+        gauge.bpm = hr;
+        refreshLevels();
+        checkStressNudge();
         chart.invalidate();
     }
 
@@ -416,7 +662,7 @@ public class MainActivity extends Activity {
         int n = 0;
         for (int k = 1; k < w.size(); k++) {
             int d = w.get(k) - w.get(k - 1);
-            if (Math.abs(d) > 250) continue; // ignore artefacts
+            if (Math.abs(d) > 250) continue;
             s += (double) d * d;
             n++;
         }
@@ -424,14 +670,7 @@ public class MainActivity extends Activity {
         return (int) Math.round(Math.sqrt(s / n));
     }
 
-    /** Indicative stress score 0 to 100, from ln(RMSSD): about 90 ms gives 0, about 12 ms gives 100. */
-    int stressScore(int rmssd) {
-        double ln = Math.log(Math.max(1, rmssd));
-        double score = (4.5 - ln) / (4.5 - 2.5) * 100.0;
-        return (int) Math.max(0, Math.min(100, Math.round(score)));
-    }
-
-    // ---------------------------------------------------------------- Breathing
+    // ------------------------------------------------------------ Breathing
 
     void startBreath() {
         breathing = true;
@@ -439,32 +678,30 @@ public class MainActivity extends Activity {
         breathStartHr = lastHr;
         sessionText.setText("");
         btnBreath.setText("Terminer la séance");
-        breath.start(breathStart);
+        gauge.startBreath(breathStart);
     }
 
     void stopBreath() {
         breathing = false;
-        breath.stop();
-        btnBreath.setText("Commencer à respirer");
+        gauge.stopBreath();
+        btnBreath.setText("Respirer");
         long mins = Math.round((System.currentTimeMillis() - breathStart) / 60000.0);
         if (breathStartHr > 0 && lastHr > 0) {
             int d = breathStartHr - lastHr;
-            if (d > 0) sessionText.setText("Ton cœur est passé de " + breathStartHr + " à " + lastHr + ". " + d + " battements plus calme.");
-            else sessionText.setText("Séance terminée. Ton cœur est à " + lastHr + ".");
+            if (d > 0) sessionText.setText("Ton cœur est passé de " + breathStartHr + " à " + lastHr + " bpm. " + d + " battements plus calme.");
+            else sessionText.setText("Séance terminée. Ton cœur est à " + lastHr + " bpm.");
         } else {
             sessionText.setText(mins >= 1 ? mins + " min de calme offertes à toi-même." : "Chaque souffle compte.");
         }
     }
 
-    // ---------------------------------------------------------------- Journal
-
-    SharedPreferences prefs() {
-        return getSharedPreferences("pulse", MODE_PRIVATE);
-    }
+    // ------------------------------------------------------------ Journal
 
     void markAnxious() {
         String time = new SimpleDateFormat("EEE d MMM, HH:mm", Locale.FRANCE).format(new Date());
-        String line = time + "  ·  pouls " + (lastHr > 0 ? lastHr : "--") + "  ·  HRV " + (lastRmssd > 0 ? lastRmssd + " ms" : "--");
+        String line = time + "   pouls " + (lastHr > 0 ? lastHr : "--")
+                + "   HRV " + (lastRmssd > 0 ? lastRmssd + " ms" : "--")
+                + "   stress " + (lastStress >= 0 ? lastStress : "--");
         String old = prefs().getString("journal", "");
         String all = line + (old.isEmpty() ? "" : "\n" + old);
         String[] lines = all.split("\n");
@@ -493,38 +730,42 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------------------------------------------------------------- Views
+    // ------------------------------------------------------------ Views
 
-    class BreathView extends View {
+    /** Ring gauge: heart rate on a 270 degree arc, breathing circle inside. */
+    class GaugeView extends View {
         int bpm = -1;
+        int zoneColor = MUTED;
+        String zoneLabel = "";
         boolean running = false;
         long t0 = 0;
-        final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
-        final Paint halo = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint arc = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         final Paint big = new Paint(Paint.ANTI_ALIAS_FLAG);
         final Paint small = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final RectF box = new RectF();
 
-        BreathView(Context c) {
+        GaugeView(Context c) {
             super(c);
-            ring.setStyle(Paint.Style.STROKE);
-            ring.setStrokeWidth(dp(1.5f));
-            ring.setColor(GLOW);
-            big.setColor(GLOW);
+            track.setStyle(Paint.Style.STROKE);
+            track.setStrokeCap(Paint.Cap.ROUND);
+            track.setColor(LINE);
+            arc.setStyle(Paint.Style.STROKE);
+            arc.setStrokeCap(Paint.Cap.ROUND);
+            big.setColor(INK);
             big.setTextAlign(Paint.Align.CENTER);
-            big.setTextSize(dp(64));
             big.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-            small.setColor(DIM);
             small.setTextAlign(Paint.Align.CENTER);
-            small.setTextSize(dp(14));
         }
 
-        void start(long t) {
+        void startBreath(long t) {
             t0 = t;
             running = true;
             invalidate();
         }
 
-        void stop() {
+        void stopBreath() {
             running = false;
             invalidate();
         }
@@ -532,38 +773,87 @@ public class MainActivity extends Activity {
         @Override
         protected void onDraw(Canvas cv) {
             float w = getWidth(), h = getHeight();
-            float cx = w / 2f, cy = h / 2f;
-            float max = Math.min(w, h) / 2f - dp(6);
-            float k = 0.6f;
-            String cue = "Prêt quand tu l'es";
+            float cx = w / 2f, cy = h / 2f + dp(6);
+            float r = Math.min(w, h) / 2f - dp(16);
+            float stroke = dp(12);
+            track.setStrokeWidth(stroke);
+            arc.setStrokeWidth(stroke);
+            box.set(cx - r, cy - r, cx + r, cy + r);
+            cv.drawArc(box, 135, 270, false, track);
+            if (bpm > 0) {
+                float p = Math.min(1f, Math.max(0f, (bpm - 40f) / (hrMax() - 40f)));
+                arc.setColor(zoneColor);
+                cv.drawArc(box, 135, Math.max(2f, 270 * p), false, arc);
+            }
+
+            // breathing disc
+            float k = 0.55f;
+            String cue = null;
             if (running) {
                 double t = ((System.currentTimeMillis() - t0) % 10000) / 1000.0;
                 boolean in = t < 5;
-                double p = in ? t / 5.0 : (t - 5) / 5.0;
-                double e = (1 - Math.cos(Math.PI * p)) / 2; // ease in out
-                k = (float) (in ? 0.6 + 0.4 * e : 1.0 - 0.4 * e);
+                double q = in ? t / 5.0 : (t - 5) / 5.0;
+                double e = (1 - Math.cos(Math.PI * q)) / 2;
+                k = (float) (in ? 0.55 + 0.25 * e : 0.80 - 0.25 * e);
                 cue = in ? "Inspire" : "Expire";
-            } else if (sessionText != null && sessionText.getText().length() > 0) {
-                cue = "Bien joué";
             }
-            float r = max * k;
-            halo.setShader(new RadialGradient(cx, cy, Math.max(1, r * 1.25f),
-                    new int[]{Color.argb(90, 242, 163, 127), Color.argb(30, 224, 112, 90), Color.argb(0, 0, 0, 0)},
-                    new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
-            cv.drawCircle(cx, cy, r * 1.25f, halo);
-            ring.setAlpha(running ? 220 : 130);
-            cv.drawCircle(cx, cy, r * 0.8f, ring);
-            cv.drawText(bpm > 0 ? String.valueOf(bpm) : "--", cx, cy + dp(10), big);
-            cv.drawText("battements par minute", cx, cy + dp(34), small);
-            small.setColor(INK);
-            small.setTextSize(dp(17));
-            cv.drawText(cue, cx, cy + dp(62), small);
-            small.setColor(DIM);
+            fill.setColor(Color.argb(running ? 46 : 22, Color.red(ACCENT), Color.green(ACCENT), Color.blue(ACCENT)));
+            cv.drawCircle(cx, cy, r * k, fill);
+
+            big.setTextSize(dp(64));
+            cv.drawText(bpm > 0 ? String.valueOf(bpm) : "--", cx, cy + dp(14), big);
             small.setTextSize(dp(14));
+            small.setColor(MUTED);
+            cv.drawText("bpm", cx, cy + dp(38), small);
+            small.setTextSize(dp(16));
+            if (cue != null) {
+                small.setColor(ACCENT);
+                cv.drawText(cue, cx, cy + dp(66), small);
+            } else if (bpm > 0) {
+                small.setColor(zoneColor);
+                cv.drawText(zoneLabel, cx, cy + dp(66), small);
+            }
             if (running) postInvalidateOnAnimation();
         }
     }
 
+    /** Thin horizontal meter with coloured segments and a marker. */
+    class MeterView extends View {
+        final int[] colors;
+        float pos = -1;
+        int markColor = INK;
+        final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        MeterView(Context c, int[] colors) {
+            super(c);
+            this.colors = colors;
+        }
+
+        void set(float pos, int color) {
+            this.pos = pos;
+            this.markColor = color;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas cv) {
+            float w = getWidth(), h = getHeight();
+            float bar = dp(4), y = h / 2f;
+            float gap = dp(3);
+            float seg = (w - gap * (colors.length - 1)) / colors.length;
+            for (int i = 0; i < colors.length; i++) {
+                float x0 = i * (seg + gap);
+                p.setColor(Color.argb(pos < 0 ? 40 : 90, Color.red(colors[i]), Color.green(colors[i]), Color.blue(colors[i])));
+                cv.drawRoundRect(x0, y - bar / 2, x0 + seg, y + bar / 2, bar, bar, p);
+            }
+            if (pos >= 0) {
+                p.setColor(markColor);
+                cv.drawCircle(Math.max(h / 2f, Math.min(w - h / 2f, pos * w)), y, h / 2f - dp(0.5f), p);
+            }
+        }
+    }
+
+    /** Heart rate line for the last 5 minutes, coloured by zone. */
     class ChartView extends View {
         final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
         final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -572,18 +862,17 @@ public class MainActivity extends Activity {
         ChartView(Context c) {
             super(c);
             line.setStyle(Paint.Style.STROKE);
-            line.setStrokeWidth(dp(2));
-            line.setColor(GLOW);
-            line.setStrokeJoin(Paint.Join.ROUND);
-            text.setColor(DIM);
+            line.setStrokeWidth(dp(2.5f));
+            line.setStrokeCap(Paint.Cap.ROUND);
+            text.setColor(MUTED);
             text.setTextSize(dp(12));
-            bg.setColor(CARD);
+            bg.setColor(SURFACE);
         }
 
         @Override
         protected void onDraw(Canvas cv) {
             float w = getWidth(), h = getHeight();
-            cv.drawRoundRect(0, 0, w, h, dp(14), dp(14), bg);
+            cv.drawRoundRect(0, 0, w, h, dp(18), dp(18), bg);
             if (hrLog.size() < 2) {
                 text.setTextAlign(Paint.Align.CENTER);
                 cv.drawText("La courbe de ton cœur apparaîtra ici", w / 2f, h / 2f + dp(4), text);
@@ -596,20 +885,21 @@ public class MainActivity extends Activity {
                 hi = Math.max(hi, p[1]);
             }
             float min = lo - 4, max = hi + 4;
-            Path path = new Path();
-            boolean first = true;
+            float pad = dp(14);
+            float px = -1, py = -1;
             for (long[] p : hrLog) {
-                float x = w - (now - p[0]) / 300000f * w;
-                float y = h - dp(10) - (p[1] - min) / (max - min) * (h - dp(20));
-                if (first) {
-                    path.moveTo(x, y);
-                    first = false;
-                } else path.lineTo(x, y);
+                float x = pad + (w - 2 * pad) * (1 - (now - p[0]) / 300000f);
+                float y = h - pad - (p[1] - min) / (max - min) * (h - 2 * pad);
+                if (px >= 0) {
+                    line.setColor(HR_COLORS[hrZone((int) p[1])]);
+                    cv.drawLine(px, py, x, y, line);
+                }
+                px = x;
+                py = y;
             }
-            cv.drawPath(path, line);
-            text.setTextAlign(Paint.Align.LEFT);
-            cv.drawText(String.valueOf(hi), dp(8), dp(16), text);
-            cv.drawText(String.valueOf(lo), dp(8), h - dp(6), text);
+            text.setTextAlign(Paint.Align.RIGHT);
+            cv.drawText(hi + " bpm", w - pad, pad + dp(4), text);
+            cv.drawText(lo + " bpm", w - pad, h - pad + dp(4), text);
         }
     }
 }
