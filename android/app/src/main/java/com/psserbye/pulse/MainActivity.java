@@ -4,6 +4,11 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DatePickerDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.TimePickerDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
@@ -14,6 +19,7 @@ import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Canvas;
@@ -53,7 +59,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 
 /**
- * ROAZ 0.4 - Le calme commence a l'interieur.
+ * ROAZ 0.5 - Le calme commence a l'interieur.
  * Live stress from heart rate variability, heart rate zones, guided breathing,
  * a journal of difficult moments and personal trends.
  *
@@ -115,6 +121,13 @@ public class MainActivity extends Activity {
     int lastStress = -1;
     long highStressSince = 0;
     long lastNudge = 0;
+    long highHrSince = 0;
+    long lastHrAlert = 0;
+    boolean stressAlerted = false;
+    long sportUntil = 0;
+    boolean serviceOn = false;
+    boolean askedNotif = false;
+    TextView alertsChip, sportChip, quietText, alertsInfo;
     long lastRecord = 0;
 
     final TreeMap<String, double[]> days = new TreeMap<>();
@@ -162,7 +175,22 @@ public class MainActivity extends Activity {
         buildUi();
         showTab(0);
         renderAll();
+        createChannels();
+        handleIntent(getIntent());
         if (birthYear() <= 0) ui.postDelayed(this::askBirthDate, 500);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleIntent(intent);
+    }
+
+    void handleIntent(Intent intent) {
+        if (intent != null && intent.getBooleanExtra("breathe", false)) {
+            showTab(1);
+            if (!breathing) startBreath();
+        }
     }
 
     @Override
@@ -658,6 +686,7 @@ public class MainActivity extends Activity {
         b1.setLayoutParams(lp(MATCH, dp(54), dp(16)));
         c.addView(b1);
         c.addView(b2);
+        c.addView(buildAlertsCard());
 
         nowMessage = text("", 15, SAGE, 400);
         nowMessage.setGravity(Gravity.CENTER);
@@ -836,6 +865,7 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------ Render
 
     void renderAll() {
+        renderAlerts();
         renderConn();
         renderNow();
         renderAge();
@@ -1182,19 +1212,176 @@ public class MainActivity extends Activity {
         }
     }
 
-    void checkStressNudge() {
+    // ------------------------------------------------------------ Alerts
+
+    static final String CH_ALERTS = "alerts";
+
+    void createChannels() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        NotificationChannel a = new NotificationChannel(CH_ALERTS, "Alertes de stress et de pouls", NotificationManager.IMPORTANCE_HIGH);
+        a.setDescription("Te prévient quand ton stress ou ton pouls restent élevés.");
+        nm.createNotificationChannel(a);
+        NotificationChannel m = new NotificationChannel(MonitorService.CHANNEL, "Écoute en arrière-plan", NotificationManager.IMPORTANCE_LOW);
+        m.setDescription("Garde ROAZ connecté à ton bracelet quand l'écran est éteint.");
+        nm.createNotificationChannel(m);
+    }
+
+    boolean alertsOn() {
+        return prefs().getBoolean("alerts_on", true);
+    }
+
+    int quietFrom() {
+        return prefs().getInt("quiet_from", 23);
+    }
+
+    int quietTo() {
+        return prefs().getInt("quiet_to", 7);
+    }
+
+    boolean isQuiet() {
+        int h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        int f = quietFrom(), t = quietTo();
+        if (f == t) return false;
+        return f > t ? (h >= f || h < t) : (h >= f && h < t);
+    }
+
+    int hrAlertThreshold() {
+        return (int) Math.round(hrMax() * 0.7);
+    }
+
+    boolean sportMode() {
+        return System.currentTimeMillis() < sportUntil;
+    }
+
+    void notifyUser(int id, String title, String body, boolean openBreath) {
+        if (!alertsOn() || isQuiet()) return;
+        try {
+            Intent i = new Intent(this, MainActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            if (openBreath) i.putExtra("breathe", true);
+            PendingIntent pi = PendingIntent.getActivity(this, id, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            Notification n = new Notification.Builder(this, CH_ALERTS)
+                    .setSmallIcon(R.drawable.ic_stat_roaz)
+                    .setColor(SAGE)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(new Notification.BigTextStyle().bigText(body))
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build();
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.notify(id, n);
+        } catch (Exception ignored) {
+        }
+    }
+
+    void checkAlerts() {
         long now = System.currentTimeMillis();
         boolean resting = lastHr > 0 && hrZone(lastHr) == 0;
+
+        // Stress in the red, at rest, for 5 minutes
         if (lastStress >= 67 && resting && !breathing) {
             if (highStressSince == 0) highStressSince = now;
-            if (now - highStressSince > 180000 && now - lastNudge > 1200000) {
+            if (now - highStressSince > 300000 && now - lastNudge > 1800000) {
                 lastNudge = now;
+                stressAlerted = true;
                 nowMessage.setText("Ton stress est élevé depuis quelques minutes. Et si on respirait ensemble ?");
-                vibrate(350);
+                notifyUser(2, "Ton stress est dans le rouge", "Depuis 5 minutes. Et si on respirait ensemble ? Touche ici pour commencer.", true);
             }
         } else {
             highStressSince = 0;
         }
+
+        // Back to calm after an alert
+        if (stressAlerted && lastStress >= 0 && lastStress < 34) {
+            stressAlerted = false;
+            notifyUser(3, "Ton stress est redescendu", "Bien joué. Ton corps a retrouvé son calme.", false);
+        }
+
+        // Heart rate above the personal threshold for 10 minutes, outside sport mode
+        if (lastHr >= hrAlertThreshold() && !sportMode()) {
+            if (highHrSince == 0) highHrSince = now;
+            if (now - highHrSince > 600000 && now - lastHrAlert > 1800000) {
+                lastHrAlert = now;
+                notifyUser(4, "Ton pouls reste élevé", "Au-dessus de " + hrAlertThreshold()
+                        + " bpm depuis 10 minutes. Si tu ne fais pas de sport, pose-toi un instant et respire.", true);
+            }
+        } else {
+            highHrSince = 0;
+        }
+    }
+
+    LinearLayout buildAlertsCard() {
+        LinearLayout cd = card();
+        cd.setLayoutParams(lp(MATCH, WRAP, dp(16)));
+        cardTitle(cd, "Alertes", null);
+        alertsInfo = text("", 13, MUTED, 400);
+        alertsInfo.setLineSpacing(dp(2), 1f);
+        alertsInfo.setPadding(0, dp(2), 0, dp(10));
+        cd.addView(alertsInfo);
+        LinearLayout r = row();
+        alertsChip = chip("");
+        alertsChip.setOnClickListener(v -> {
+            prefs().edit().putBoolean("alerts_on", !alertsOn()).apply();
+            renderAlerts();
+        });
+        sportChip = chip("");
+        sportChip.setOnClickListener(v -> {
+            sportUntil = sportMode() ? 0 : System.currentTimeMillis() + 2 * 3600000L;
+            highHrSince = 0;
+            renderAlerts();
+        });
+        r.addView(alertsChip);
+        r.addView(sportChip);
+        cd.addView(r);
+        quietText = text("", 13, SOFT, 400);
+        quietText.setPadding(0, dp(12), 0, 0);
+        quietText.setOnClickListener(v -> askQuietHours());
+        cd.addView(quietText);
+        return cd;
+    }
+
+    void renderAlerts() {
+        if (alertsChip == null) return;
+        styleChip(alertsChip, alertsOn(), true);
+        alertsChip.setText(alertsOn() ? "Alertes actives" : "Alertes coupées");
+        boolean sport = sportMode();
+        styleChip(sportChip, sport, true);
+        sportChip.setText(sport ? "Mode sport, 2 h" : "Mode sport");
+        alertsInfo.setText("Stress dans le rouge pendant 5 min, au repos. Pouls au-dessus de "
+                + hrAlertThreshold() + " bpm pendant 10 min. Une pause de 30 min entre deux alertes.");
+        quietText.setText(String.format(Locale.FRANCE, "Silence de %d h à %d h · modifier", quietFrom(), quietTo()));
+    }
+
+    void askQuietHours() {
+        TimePickerDialog from = new TimePickerDialog(this, android.R.style.Theme_DeviceDefault_Dialog, (v1, h1, m1) -> {
+            TimePickerDialog to = new TimePickerDialog(this, android.R.style.Theme_DeviceDefault_Dialog, (v2, h2, m2) -> {
+                prefs().edit().putInt("quiet_from", h1).putInt("quiet_to", h2).apply();
+                renderAlerts();
+            }, quietTo(), 0, true);
+            to.setTitle("Fin du silence");
+            to.show();
+        }, quietFrom(), 0, true);
+        from.setTitle("Début du silence");
+        from.show();
+    }
+
+    void startMonitor() {
+        if (serviceOn) return;
+        try {
+            startForegroundService(new Intent(this, MonitorService.class));
+            serviceOn = true;
+        } catch (Exception ignored) {
+        }
+    }
+
+    void stopMonitor() {
+        try {
+            stopService(new Intent(this, MonitorService.class));
+        } catch (Exception ignored) {
+        }
+        serviceOn = false;
     }
 
     // ------------------------------------------------------------ Bluetooth
@@ -1209,6 +1396,7 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        askedNotif = true;
         if (hasBtPermission()) connect();
         else setStatus("Sans l'autorisation « Appareils à proximité », ROAZ ne peut pas parler au bracelet.");
     }
@@ -1227,8 +1415,14 @@ public class MainActivity extends Activity {
     }
 
     void connect() {
-        if (!hasBtPermission()) {
-            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, 1);
+        boolean needNotif = Build.VERSION.SDK_INT >= 33 && !askedNotif
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED;
+        if (!hasBtPermission() || needNotif) {
+            ArrayList<String> perms = new ArrayList<>();
+            if (!hasBtPermission()) perms.add(Manifest.permission.BLUETOOTH_CONNECT);
+            if (needNotif) perms.add(Manifest.permission.POST_NOTIFICATIONS);
+            askedNotif = true;
+            requestPermissions(perms.toArray(new String[0]), 1);
             return;
         }
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
@@ -1244,6 +1438,7 @@ public class MainActivity extends Activity {
         }
         wantConnected = true;
         renderConn();
+        startMonitor();
         try {
             setStatus("Connexion au bracelet…");
             if (gatt != null) {
@@ -1267,6 +1462,7 @@ public class MainActivity extends Activity {
         } catch (SecurityException ignored) {
         }
         gatt = null;
+        stopMonitor();
         renderConn();
         renderNow();
         setStatus("Bracelet déconnecté.");
@@ -1378,7 +1574,7 @@ public class MainActivity extends Activity {
         lastStress = lastRmssd > 0 ? stressScore(lastRmssd) : -1;
         record(now);
         renderNow();
-        checkStressNudge();
+        checkAlerts();
     }
 
     int rmssd(long now) {
@@ -1493,6 +1689,7 @@ public class MainActivity extends Activity {
         wantConnected = false;
         breathing = false;
         ui.removeCallbacksAndMessages(null);
+        stopMonitor();
         try {
             if (gatt != null) gatt.close();
         } catch (SecurityException ignored) {
