@@ -1,19 +1,24 @@
-# PULSE
+# ROAZ
 
-Heart rate and stress companion, compatible with a WHOOP strap. Free and local.
+*Le calme commence à l'intérieur.*
 
-PULSE reads the standard Bluetooth heart rate signal, shows live heart rate,
-HRV and an indicative stress score, guides breathing sessions and keeps a
-private journal of anxiety moments. All data stays on the phone.
+Stress and heart companion, compatible with a WHOOP strap. Free and local.
 
-PULSE is an independent project. It is not affiliated with, endorsed by or
+ROAZ reads the standard Bluetooth heart rate signal and shows a live stress
+score based on heart rate variability, heart rate zones, guided breathing
+sessions, a private journal of difficult moments and personal trends.
+All data stays on the phone.
+
+The name was born from the people I love.
+
+ROAZ is an independent project. It is not affiliated with, endorsed by or
 connected to WHOOP, Inc. WHOOP is a trademark of its owner.
 
-PULSE is a self-awareness tool, not a medical device.
+ROAZ is a self-awareness tool, not a medical device.
 
 ## Install
 
-Android: download the latest `PULSE.apk` from the Releases page.
+Android: download the latest `ROAZ.apk` from the Releases page.
 
 ## Copyright
 
