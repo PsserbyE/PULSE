@@ -53,7 +53,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 
 /**
- * ROAZ 0.3 - Le calme commence a l'interieur.
+ * ROAZ 0.4 - Le calme commence a l'interieur.
  * Live stress from heart rate variability, heart rate zones, guided breathing,
  * a journal of difficult moments and personal trends.
  *
@@ -592,9 +592,11 @@ public class MainActivity extends Activity {
         LinearLayout c = column();
         LinearLayout head = row();
         LinearLayout brandCol = column();
-        TextView brand = text("ROAZ", 20, INK, 500);
-        brand.setLetterSpacing(0.22f);
-        brandCol.addView(brand);
+        WordmarkView brand = new WordmarkView(this);
+        brand.setContentDescription("ROAZ");
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(26 * 618f / 146f), dp(26));
+        blp.bottomMargin = dp(4);
+        brandCol.addView(brand, blp);
         String today = new SimpleDateFormat("EEEE d MMMM", Locale.FRANCE).format(new Date());
         brandCol.addView(text(capital(today), 13, MUTED, 400));
         head.addView(brandCol, new LinearLayout.LayoutParams(0, WRAP, 1));
@@ -1570,6 +1572,59 @@ public class MainActivity extends Activity {
             }
             cv.drawText(label, cx, cy + dp(54), small);
             if (isShown()) postInvalidateDelayed(50);
+        }
+    }
+
+    /** The ROAZ wordmark: heavy forward-leaning letters and a heartbeat that settles. */
+    class WordmarkView extends View {
+        final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint pulse = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Path letters = new Path();
+        final Path zed = new Path();
+        final Path beat = new Path();
+
+        WordmarkView(Context c) {
+            super(c);
+            ink.setStyle(Paint.Style.STROKE);
+            ink.setStrokeWidth(28);
+            ink.setStrokeCap(Paint.Cap.BUTT);
+            ink.setStrokeJoin(Paint.Join.MITER);
+            ink.setStrokeMiter(4);
+            ink.setColor(INK);
+            pulse.setStyle(Paint.Style.STROKE);
+            pulse.setStrokeWidth(9);
+            pulse.setStrokeCap(Paint.Cap.ROUND);
+            pulse.setStrokeJoin(Paint.Join.ROUND);
+            pulse.setColor(SAGE);
+            letters.moveTo(14, 100);
+            letters.lineTo(14, 0);
+            letters.moveTo(14, 48);
+            letters.cubicTo(14, 22, 32, 14, 62, 14);
+            letters.addCircle(122, 50, 36, Path.Direction.CW);
+            letters.addCircle(230, 50, 36, Path.Direction.CW);
+            letters.moveTo(266, 0);
+            letters.lineTo(266, 100);
+            zed.moveTo(294, 14);
+            zed.lineTo(364, 14);
+            zed.lineTo(302, 86);
+            zed.lineTo(372, 86);
+            float[] pts = {386, 86, 398, 86, 410, 22, 424, 116, 434, 86, 454, 86, 462, 52, 472, 108, 479, 86,
+                    499, 86, 504, 70, 510, 100, 514, 86, 584, 86};
+            beat.moveTo(pts[0], pts[1]);
+            for (int i = 2; i < pts.length; i += 2) beat.lineTo(pts[i], pts[i + 1]);
+        }
+
+        @Override
+        protected void onDraw(Canvas cv) {
+            float s = getHeight() / 146f;
+            cv.save();
+            cv.scale(s, s);
+            cv.translate(26, 18);
+            cv.skew(-0.2493f, 0);
+            cv.drawPath(letters, ink);
+            cv.drawPath(zed, ink);
+            cv.drawPath(beat, pulse);
+            cv.restore();
         }
     }
 
