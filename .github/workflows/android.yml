@@ -28,11 +28,11 @@ jobs:
         working-directory: android
         run: gradle assembleDebug --no-daemon --stacktrace
       - name: Rename APK
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk PULSE.apk
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk ROAZ.apk
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: android-${{ github.run_number }}
-          name: PULSE Android ${{ github.run_number }}
-          body: Install PULSE.apk on your Android phone.
-          files: PULSE.apk
+          name: ROAZ Android ${{ github.run_number }}
+          body: Install ROAZ.apk on your Android phone.
+          files: ROAZ.apk
